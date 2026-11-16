@@ -405,7 +405,7 @@ class Evaluator:
                 cached_p = self.shared.llm_context_scores.get(sample["sample_id"]) if key == "llm_context" else None
                 requery = os.getenv("REALWORLD_LLM_SCREEN_REQUERY", "0") in ("1", "true", "True")
                 if key == "llm_context" and cached_p is not None and not requery:
-                    record[f"{key}_pred"] = int(float(cached_p) >= 0.5)
+                    record[f"{key}_pred"] = int(float(cached_p) >= 0.2)
                     record[f"{key}_p"] = float(cached_p)
                     record[key] = {
                         "status": "reused",
