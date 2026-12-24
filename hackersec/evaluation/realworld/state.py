@@ -23,7 +23,9 @@ ROOT = Path(os.getenv("REALWORLD_DIR", "workspace/realworld"))
 RESULTS_DIR = Path(os.getenv("REALWORLD_RESULTS_DIR", "eval_results/realworld"))
 
 CACHE_DIR = ROOT / "cache"
-REPOS_DIR = ROOT / "repos"
+# Override with REALWORLD_REPOS_DIR (e.g. local SSD on Colab) so temporary bare
+# git clones during `build` do not hit slow FUSE filesystems like Google Drive.
+REPOS_DIR = Path(os.getenv("REALWORLD_REPOS_DIR") or (ROOT / "repos"))
 FILES_DIR = ROOT / "files"
 RULES_DIR = ROOT / "semgrep_rules"
 SAMPLES_PATH = ROOT / "samples.jsonl"
