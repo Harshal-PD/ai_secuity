@@ -44,3 +44,19 @@ def test_query_taint_success_flow():
         assert result["cpg_status"] == "success"
         assert len(result["taint_paths"]) == 1
         assert result["taint_paths"][0][1]["line"] == 10
+
+
+def test_joern_client_bearer_auth_from_env(monkeypatch):
+    monkeypatch.setenv("JOERN_SERVER_AUTH_TOKEN", "secret-tok-123")
+    client = JoernClient(base_url="http://fake-joern:9000")
+    assert client.client.headers.get("Authorization") == "Bearer secret-tok-123"
+
+
+def test_joern_client_basic_auth_from_env(monkeypatch):
+    monkeypatch.delenv("JOERN_SERVER_AUTH_TOKEN", raising=False)
+    monkeypatch.delenv("JOERN_AUTH_TOKEN", raising=False)
+    monkeypatch.setenv("JOERN_SERVER_AUTH_USERNAME", "admin")
+    monkeypatch.setenv("JOERN_SERVER_AUTH_PASSWORD", "pw123")
+    client = JoernClient(base_url="http://fake-joern:9000")
+    assert client.client.auth is not None
+    assert "Authorization" not in client.client.headers

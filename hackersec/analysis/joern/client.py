@@ -62,9 +62,38 @@ def _between(text: str, begin: str, end: str) -> str | None:
 
 
 class JoernClient:
-    def __init__(self, base_url: str = _DEFAULT_JOERN_URL):
+    def __init__(
+        self,
+        base_url: str = _DEFAULT_JOERN_URL,
+        auth_token: str | None = None,
+        auth_username: str | None = None,
+        auth_password: str | None = None,
+    ):
         self.base_url = base_url.rstrip("/")
-        self.client = httpx.Client(timeout=_QUERY_TIMEOUT)
+        token = (
+            auth_token
+            if auth_token is not None
+            else (os.getenv("JOERN_SERVER_AUTH_TOKEN") or os.getenv("JOERN_AUTH_TOKEN") or "")
+        ).strip()
+        user = (
+            auth_username
+            if auth_username is not None
+            else (os.getenv("JOERN_SERVER_AUTH_USERNAME") or os.getenv("JOERN_AUTH_USERNAME") or "")
+        ).strip()
+        pwd = (
+            auth_password
+            if auth_password is not None
+            else (os.getenv("JOERN_SERVER_AUTH_PASSWORD") or os.getenv("JOERN_AUTH_PASSWORD") or "")
+        ).strip()
+
+        headers = {}
+        auth = None
+        if token:
+            headers["Authorization"] = f"Bearer {token}"
+        elif user or pwd:
+            auth = httpx.BasicAuth(user, pwd)
+
+        self.client = httpx.Client(timeout=_QUERY_TIMEOUT, headers=headers, auth=auth)
         self._sync_endpoint = True
 
     def ping(self) -> bool:
@@ -79,6 +108,13 @@ class JoernClient:
         """True once the server can actually evaluate a query."""
         try:
             out = self._execute_raw('"<<HS_" + "OK>>"', timeout=_READY_TIMEOUT)
+        except httpx.HTTPStatusError as e:
+            if e.response.status_code in (401, 403):
+                logger.warning(
+                    f"Joern at {self.base_url} returned HTTP {e.response.status_code} (auth required). "
+                    "Set JOERN_SERVER_AUTH_TOKEN (or JOERN_SERVER_AUTH_USERNAME/PASSWORD) to match the Joern server."
+                )
+            return False
         except (httpx.HTTPError, JoernQueryError):
             return False
         return "<<HS_OK>>" in (out.get("stdout") or "")
