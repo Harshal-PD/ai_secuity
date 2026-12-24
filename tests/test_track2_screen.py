@@ -362,6 +362,23 @@ class TestCrossFileCallees:
         ev = check_sanitizer_evidence(context_code(rendered), "if not real.startswith(BASE_DIR): raise ValueError()")
         assert ev["grounded"] is True
 
+    def test_find_callees_handles_chained_method_calls_at_same_offset(self, tmp_path):
+        """Regression: chained calls like `foo().bar().baz()` share (lineno, col_offset)
+        with `_dotted(f.value)` returning None on the outer call and str on the inner call."""
+        from hackersec.analysis.llm import repo_context
+
+        app = tmp_path / "app"
+        app.mkdir()
+        (app / "helper.py").write_text("def normalize(x):\n    return x.strip()\n", encoding="utf-8")
+        src = (
+            "from . import helper\n"
+            "def f(raw):\n"
+            "    return helper.normalize(raw).lower().strip()\n"
+        )
+        (app / "main.py").write_text(src, encoding="utf-8")
+        callees = repo_context.find_callees(tmp_path, "app/main.py", src, start=2, end=3)
+        assert [(c["path"], c["name"]) for c in callees] == [("app/helper.py", "normalize")]
+
 
 # ── Downstream fixes: TRACK2_STRICT & Fusion static_strength ───────────────
 

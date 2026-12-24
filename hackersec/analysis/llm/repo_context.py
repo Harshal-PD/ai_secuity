@@ -426,7 +426,7 @@ def find_callees(
             calls.append((n.lineno, n.col_offset, "direct", None, f.id))
         elif isinstance(f, ast.Attribute):
             calls.append((n.lineno, n.col_offset, "attr", _dotted(f.value), f.attr))
-    calls.sort()
+    calls.sort(key=lambda c: (c[0], c[1], c[2], c[3] or "", c[4]))
 
     parsed_cache: dict[str, tuple[ast.AST, list[str]] | None] = {}
 
