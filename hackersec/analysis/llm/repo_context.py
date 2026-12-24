@@ -15,16 +15,33 @@ method's class. A call that matches by name alone is not reported.
 
 import ast
 import os
+import posixpath
 import re
 import warnings
-from pathlib import PurePosixPath
+from pathlib import Path, PurePosixPath
 
 from hackersec.analysis.llm.context import _FUNCS, _numbered, _target
 
-REPO_CONTEXT_CHARS = int(os.getenv("LLM_REPO_CONTEXT_CHARS", "800"))
-MAX_CALLERS = 3
+REPO_CONTEXT_CHARS = int(os.getenv("LLM_REPO_CONTEXT_CHARS", "1200"))
+MAX_CALLERS = 2
+MAX_CALLEES = 3
+CALLEE_BODY_LINES = 6
 STORED_SITES = 10
 LINE_CHARS = 160
+MAX_COMPANION_BYTES = 400_000
+
+# Builtin / stdlib / generic method names skipped when heuristically resolving
+# object-attribute calls (`obj.method(...)`) across imported companion files.
+_GENERIC_ATTRS = {
+    "get", "set", "pop", "put", "add", "append", "extend", "update", "items",
+    "keys", "values", "read", "write", "close", "flush", "seek", "open",
+    "join", "split", "rsplit", "strip", "lstrip", "rstrip", "replace",
+    "format", "encode", "decode", "lower", "upper", "startswith", "endswith",
+    "match", "search", "sub", "findall", "find", "index", "count", "copy",
+    "clear", "sort", "remove", "insert", "info", "debug", "warning", "error",
+    "exception", "critical", "log", "isinstance", "len", "str", "int", "float",
+    "bool", "list", "dict", "tuple", "type", "super", "next", "iter",
+}
 
 _ROUTE_METHODS = {"route", "get", "post", "put", "patch", "delete", "head", "options", "websocket", "api_route"}
 _VIEW_DECORATORS = {
@@ -229,14 +246,309 @@ def find_callers(files: dict[str, str], target_path: str, source: str, start: in
             "sites": distinct[:STORED_SITES]}
 
 
-def render(entry: dict | None, callers: dict | None, max_chars: int = REPO_CONTEXT_CHARS) -> str:
-    """Prompt text for the entry point and the cross-file callers. `callers`
-    None means the repository was not available, so nothing is said about
-    callers; an empty result is reported as none found."""
+# ── Cross-file 1-hop callees (from local companion files) ──────────────────
+
+def _resolve_module_path(
+    level: int, mod: str, target_dir: PurePosixPath, repo_files: set[str]
+) -> str | None:
+    """Resolve a local import (relative or absolute) against companion files."""
+    parts = [p for p in (mod or "").split(".") if p]
+
+    def hit(candidate) -> str | None:
+        norm = posixpath.normpath(str(candidate))
+        return norm if norm in repo_files else None
+
+    if level > 0:
+        base = target_dir
+        for _ in range(level - 1):
+            base = base.parent
+        rel = base.joinpath(*parts) if parts else base
+        if parts:
+            found = hit(f"{rel}.py")
+            if found:
+                return found
+        return hit(rel / "__init__.py")
+
+    if not parts:
+        return None
+    rel = PurePosixPath(*parts)
+    for anc in (target_dir, *target_dir.parents):
+        found = hit(anc / f"{rel}.py") or hit(anc / rel / "__init__.py")
+        if found:
+            return found
+    return None
+
+
+def _target_imports(
+    tree: ast.AST, target_rel_path: str, repo_files: set[str]
+) -> tuple[dict[str, tuple[str, str]], dict[str, str], list[str]]:
+    """Map imported symbols and modules to local companion files.
+
+    Returns:
+      symbol_map: local_name -> (companion_rel_path, original_symbol_name)
+      module_map: local_mod_name -> companion_rel_path
+      imported_files: ordered list of local companion files imported by target
+    """
+    target_dir = PurePosixPath(target_rel_path).parent
+    symbol_map: dict[str, tuple[str, str]] = {}
+    module_map: dict[str, str] = {}
+    imported_files: list[str] = []
+
+    def note_file(path: str | None) -> str | None:
+        if path and path != target_rel_path:
+            if path not in imported_files:
+                imported_files.append(path)
+            return path
+        return None
+
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for a in node.names:
+                resolved = note_file(_resolve_module_path(0, a.name, target_dir, repo_files))
+                if resolved:
+                    if a.asname:
+                        module_map[a.asname] = resolved
+                    else:
+                        module_map[a.name] = resolved
+                        if "." not in a.name:
+                            module_map[a.name] = resolved
+        elif isinstance(node, ast.ImportFrom):
+            level, mod = node.level or 0, node.module or ""
+            mod_file = note_file(_resolve_module_path(level, mod, target_dir, repo_files))
+            for a in node.names:
+                if a.name == "*":
+                    continue
+                local = a.asname or a.name
+                sub_mod = f"{mod}.{a.name}" if mod else a.name
+                sub_file = note_file(_resolve_module_path(level, sub_mod, target_dir, repo_files))
+                if sub_file:
+                    module_map[local] = sub_file
+                elif mod_file:
+                    symbol_map[local] = (mod_file, a.name)
+
+    return symbol_map, module_map, imported_files
+
+
+def _callee_snippet(node: ast.AST, lines: list[str], max_lines: int = CALLEE_BODY_LINES) -> list[str]:
+    """Signature + docstring or first lines of a callee function/method."""
+    start = node.lineno
+    decs = getattr(node, "decorator_list", None) or []
+    if decs and 0 < node.lineno - decs[-1].lineno <= 2:
+        start = decs[-1].lineno
+    end = min(getattr(node, "end_lineno", None) or node.lineno, start + max_lines - 1)
+    return [_clip(s) if len(s) > LINE_CHARS else s for s in _numbered(lines, start, end)]
+
+
+def _find_def_in_tree(tree: ast.AST, name: str, class_hint: str | None = None):
+    """Find a function/method named `name` (or class `__init__` when `name` is a class)."""
+    top_funcs = []
+    methods = []
+    classes = []
+    for node in tree.body if isinstance(tree, ast.Module) else []:
+        if isinstance(node, _FUNCS) and node.name == name:
+            top_funcs.append(node)
+        elif isinstance(node, ast.ClassDef):
+            if node.name == name:
+                classes.append(node)
+            for item in node.body:
+                if isinstance(item, _FUNCS) and item.name == name:
+                    methods.append((node.name, item))
+    if top_funcs:
+        return top_funcs[0]
+    if methods:
+        if class_hint:
+            hint = class_hint.lower()
+            for cname, fn in methods:
+                if hint in cname.lower() or cname.lower() in hint:
+                    return fn
+        return methods[0][1]
+    if classes:
+        cls = classes[0]
+        init = next((m for m in cls.body if isinstance(m, _FUNCS) and m.name == "__init__"), None)
+        return init or cls
+    return None
+
+
+def find_callees(
+    root: Path | None,
+    target_rel_path: str,
+    source: str,
+    start: int,
+    end: int,
+    max_callees: int = MAX_CALLEES,
+) -> list[dict]:
+    """Extract 1-hop callee signatures + first lines from local companion files.
+
+    Runs fully offline against the companion `.py` files already stored under
+    `root` (e.g. via `backfill_companions.py`). Only searches files actually
+    imported by the target file so unrelated caller files do not leak in.
+    """
+    if root is None or not target_rel_path:
+        return []
+    root_path = Path(root)
+    if not root_path.is_dir():
+        return []
+
+    target_norm = posixpath.normpath(target_rel_path.replace("\\", "/").lstrip("/"))
+    located = _locate(source, start, end)
+    if located is None:
+        return []
+    tree, target, _ = located
+
+    disk_files: dict[str, Path] = {}
+    try:
+        for p in root_path.rglob("*.py"):
+            try:
+                rel = p.relative_to(root_path).as_posix()
+            except ValueError:
+                continue
+            if rel != target_norm:
+                disk_files[rel] = p
+    except OSError:
+        return []
+    if not disk_files:
+        return []
+
+    symbol_map, module_map, imported_files = _target_imports(tree, target_norm, set(disk_files))
+    if not imported_files:
+        return []
+
+    # Same-file callees are already rendered by context.function_context().
+    same_file_defs = {n.name for n in ast.walk(tree) if isinstance(n, _FUNCS) and n is not target}
+
+    # Collect calls inside target in source order.
+    calls: list[tuple[int, int, str, str | None, str]] = []
+    for n in ast.walk(target):
+        if not isinstance(n, ast.Call):
+            continue
+        f = n.func
+        if isinstance(f, ast.Name):
+            calls.append((n.lineno, n.col_offset, "direct", None, f.id))
+        elif isinstance(f, ast.Attribute):
+            calls.append((n.lineno, n.col_offset, "attr", _dotted(f.value), f.attr))
+    calls.sort()
+
+    parsed_cache: dict[str, tuple[ast.AST, list[str]] | None] = {}
+
+    def load_file(rel: str) -> tuple[ast.AST, list[str]] | None:
+        if rel not in parsed_cache:
+            path = disk_files.get(rel)
+            if path is None:
+                parsed_cache[rel] = None
+            else:
+                try:
+                    if path.stat().st_size > MAX_COMPANION_BYTES:
+                        parsed_cache[rel] = None
+                    else:
+                        text = path.read_text(encoding="utf-8", errors="replace")
+                        ftree = _parse(text)
+                        parsed_cache[rel] = (ftree, text.splitlines()) if ftree is not None else None
+                except OSError:
+                    parsed_cache[rel] = None
+        return parsed_cache[rel]
+
+    results: list[dict] = []
+    seen_defs: set[tuple[str, int]] = set()
+    seen_calls: set[tuple[str, str | None, str]] = set()
+
+    def record(rel: str, node: ast.AST, lines: list[str]) -> bool:
+        key = (rel, node.lineno)
+        if key in seen_defs:
+            return False
+        seen_defs.add(key)
+        results.append({
+            "path": rel,
+            "name": getattr(node, "name", ""),
+            "line": node.lineno,
+            "snippet": _callee_snippet(node, lines),
+        })
+        return True
+
+    # Pass 1: exact symbol imports (`from mod import fn`) and module calls (`mod.fn(...)`).
+    remaining_attrs: list[tuple[str | None, str]] = []
+    for _, _, kind, base, name in calls:
+        if len(results) >= max_callees:
+            break
+        ckey = (kind, base, name)
+        if ckey in seen_calls:
+            continue
+        seen_calls.add(ckey)
+
+        if kind == "direct":
+            if name in same_file_defs or name not in symbol_map:
+                continue
+            rel, orig_name = symbol_map[name]
+            loaded = load_file(rel)
+            if loaded:
+                node = _find_def_in_tree(loaded[0], orig_name)
+                if node is not None:
+                    record(rel, node, loaded[1])
+        else:
+            if base and base in module_map:
+                rel = module_map[base]
+                loaded = load_file(rel)
+                if loaded:
+                    node = _find_def_in_tree(loaded[0], name)
+                    if node is not None:
+                        record(rel, node, loaded[1])
+                        continue
+            if base == "self" and name in same_file_defs:
+                continue
+            if not name.startswith("__") and name not in _GENERIC_ATTRS:
+                remaining_attrs.append((base, name))
+
+    # Pass 2: object/wrapper attribute calls (`self.fs.write_user_file(...)`, `db.fetch_record(...)`)
+    # matched against definitions in the local companion files imported by this module.
+    for base, attr in remaining_attrs:
+        if len(results) >= max_callees:
+            break
+        hint = (base or "").split(".")[-1] if base else None
+        if hint in ("self", "cls"):
+            hint = None
+        ranked_files = sorted(
+            imported_files,
+            key=lambda p: (
+                0 if (hint and hint.lower() in PurePosixPath(p).stem.lower()) else 1,
+                -_shared_prefix(p, target_norm),
+                p,
+            ),
+        )
+        for rel in ranked_files:
+            loaded = load_file(rel)
+            if not loaded:
+                continue
+            node = _find_def_in_tree(loaded[0], attr, class_hint=hint)
+            if node is not None:
+                record(rel, node, loaded[1])
+                break
+
+    return results[:max_callees]
+
+
+def render(
+    entry: dict | None,
+    callers: dict | None,
+    max_chars: int = REPO_CONTEXT_CHARS,
+    callees: list[dict] | None = None,
+) -> str:
+    """Prompt text for the entry point, 1-hop imported callees, and cross-file
+    callers. Entry point and 1-hop callees come first so verbose callers do not
+    crowd out helper implementations. `callers` None means the repository was
+    not available, so nothing is said about callers; an empty result is
+    reported as none found."""
     parts = []
     if entry:
         where = f"{entry['path']}:{entry['line']}" if entry.get("path") else f"line {entry['line']}"
         parts.append(f"Web framework entry point ({where}): {entry['text']}")
+    if callees:
+        shown_callees = callees[:MAX_CALLEES]
+        parts.append(
+            f"Callees imported from other files (signature and first lines; {len(shown_callees)} shown):"
+        )
+        for c in shown_callees:
+            parts.append(f"  [{c['path']}]")
+            parts += c["snippet"]
+            parts.append("  ...|")
     if callers is not None:
         sites = callers.get("sites") or []
         if sites:

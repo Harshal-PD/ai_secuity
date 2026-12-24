@@ -30,7 +30,7 @@ from hackersec.analysis.llm.parser import (
     parse_vote_response,
 )
 from hackersec.analysis.llm.context import context_code
-from hackersec.analysis.llm.evidence import check_sanitizer_evidence
+from hackersec.analysis.llm.evidence import _normalize, check_sanitizer_evidence
 from hackersec.analysis.llm.function_prompter import (
     DEFENDER_CODE_CHARS,
     MIN_CODE_CHARS,
@@ -104,13 +104,60 @@ def _function_params(code: str) -> set[str]:
     return {n for n in names if n not in ("self", "cls")}
 
 
+_TRACK2_INVALID_INPUTS = {"", "none", "unknown", "n/a", "na", "self", "cls", "null"}
+_EXTERNAL_INPUT_RE = re.compile(
+    r"^(?:"
+    r"self\.[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*"
+    r"|(?:flask\.)?request(?:\.[A-Za-z_]\w*)*"
+    r"|req(?:\.[A-Za-z_]\w*)*"
+    r"|os\.environ(?:\.[A-Za-z_]\w*)*"
+    r"|os\.getenv"
+    r"|sys\.argv"
+    r"|sys\.stdin(?:\.[A-Za-z_]\w*)*"
+    r"|(?:session|cookies|headers|params|kwargs|query|form|files|body)(?:\.[A-Za-z_]\w*)*"
+    r")(?:\[[^\]]+\]|\([^)]*\))?$"
+)
+
+
+def _valid_track2_input(param: str, code: str, body: str) -> bool:
+    """True when `param` is either a real signature parameter (or attribute/index
+    access on one) OR a real external input expression (`request.*`, `self.*`,
+    `os.environ`, `sys.argv`, etc.) present in the function body."""
+    cleaned = (param or "").strip().strip("`'\"")
+    if cleaned.lower() in _TRACK2_INVALID_INPUTS:
+        return False
+
+    params = _function_params(code)
+    if cleaned in params:
+        return True
+
+    # Attribute or subscript access on a real signature parameter (e.g. `req.GET`, `payload['cmd']`).
+    root = re.split(r"[.\[\(]", cleaned, maxsplit=1)[0].strip()
+    if root and root in params:
+        return True
+
+    # External framework / environment / self.* input actually referenced in the body.
+    if not _EXTERNAL_INPUT_RE.match(cleaned):
+        return False
+    base_expr = re.split(r"[\[\(]", cleaned, maxsplit=1)[0].strip()
+    if not base_expr or base_expr in ("self", "cls"):
+        return False
+    if re.search(rf"(?<![A-Za-z0-9_]){re.escape(base_expr)}(?![A-Za-z0-9_])", body):
+        return True
+    norm_param = _normalize(cleaned)
+    return len(norm_param) >= 6 and norm_param in _normalize(body)
+
+
 def _track2_cited(attacker: dict, code: str) -> bool:
-    """The Prosecutor named a real input parameter and quoted a real body line."""
+    """The Prosecutor named a real input (signature param or verified external
+    input like `request.*` / `self.*`) and quoted a real body line."""
     param = (attacker.get("input_parameter") or "").strip()
     line = (attacker.get("state_line") or "").strip()
-    if not param or not line or param not in _function_params(code):
+    if not param or not line:
         return False
     body = "\n".join(code.splitlines()[1:])  # the signature line is not a state change
+    if not _valid_track2_input(param, code, body):
+        return False
     return check_sanitizer_evidence(body, line, 0.9)["grounded"]
 
 
@@ -277,6 +324,7 @@ class AdversarialBoard:
         gate_origin: str | None = None,
         suspicion: str | None = None,
         screen_p: float | None = None,
+        screen_anchor: dict | None = None,
     ) -> dict:
         """
         One debate over a whole function and all of its candidate findings.
@@ -303,6 +351,11 @@ class AdversarialBoard:
 
         num_ctx = getattr(self.client, "num_ctx", 4096)
         focus_lines = [f.line_start for f in findings]
+        if screen_anchor and screen_anchor.get("target_line") is not None:
+            try:
+                focus_lines.append(int(screen_anchor["target_line"]))
+            except (TypeError, ValueError):
+                pass
         full_budget = max(MIN_CODE_CHARS, code_budget(num_ctx) - len(context))
         code_text, code_truncated = fit_function_code(code, start_line, focus_lines, full_budget)
         def_code_text, _ = fit_function_code(code, start_line, focus_lines, min(DEFENDER_CODE_CHARS, full_budget))
@@ -328,7 +381,7 @@ class AdversarialBoard:
         # Legacy mode: Track 1 uses the SAST packet, Track 2 an Attacker LLM.
         use_attacker_llm = not PROSECUTOR_REBUTTAL and (USE_LLM_ATTACKER or track == TRACK_LLM_SCREEN)
         if PROSECUTOR_REBUTTAL and track == TRACK_LLM_SCREEN:
-            attacker = synthesize_screen_indictment(suspicion, screen_p, findings)
+            attacker = synthesize_screen_indictment(suspicion, screen_p, findings, anchor=screen_anchor)
         elif use_attacker_llm:
             atk_prompt = build_function_attacker_prompt(
                 function_name, def_code_text, findings, "", track=track

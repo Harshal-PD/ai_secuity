@@ -87,13 +87,17 @@ def features(record: dict, kind: str = "board") -> list[float] | None:
     )
     tool_count = int(has_semgrep) + int(has_bandit) + int(has_ast) + int(has_codeql)
     multi_tool = 1.0 if tool_count >= 2 else 0.0
-    if findings:
-        max_sev = max(_SEVERITY.get(f.get("severity"), 0.0) for f in findings)
+    static_findings = [f for f in findings if f.get("tool") != "llm_screen"]
+    if static_findings:
+        max_sev = max(_SEVERITY.get(f.get("severity"), 0.0) for f in static_findings)
         static_strength = 0.5 * max_sev + 0.5 * multi_tool
     else:
-        # No static lead: the screen's own score stands in, capped well below a
-        # real finding so it cannot outrank one.
-        static_strength = SCREEN_STRENGTH_CAP * _num(record.get("llm_context_p"), 0.5)
+        # No static lead (or only a Track 2 screen lead): the screen's own score
+        # stands in, capped well below a real finding so it cannot outrank one.
+        screen_p = record.get("llm_screen_p")
+        if screen_p is None:
+            screen_p = record.get("llm_context_p")
+        static_strength = SCREEN_STRENGTH_CAP * _num(screen_p, 0.5)
     x = [
         _num(record.get(p_key), 0.5),
         _num(board.get("defender_safety"), 0.5),

@@ -34,7 +34,7 @@ from collections import Counter, defaultdict
 
 import numpy as np
 
-from hackersec.evaluation.realworld import families, fusion, split, state
+from hackersec.evaluation.realworld import diagnostics, families, fusion, split, state
 
 BOOTSTRAP = int(os.getenv("REALWORLD_BOOTSTRAP", "1000"))
 VDS_BUDGETS = (0.005, 0.05)
@@ -106,7 +106,9 @@ COST_BUCKET = {
 }
 COST_LABELS = {
     "sast": "Static Gate (no LLM)",
+    "screen": "Soft LLM Screen (SAST-negative only)",
     "board": "Board (SAST ∪ Soft LLM Screen when enabled)",
+    "pipeline": "Shipped pipeline total (Screen + Board)",
     "llm_only": "LLM only, whole function, no SAST",
     "llm_context": "LLM only + same-file context, no SAST",
 }
@@ -114,16 +116,31 @@ COST_LABELS = {
 
 # ── Preparing records ───────────────────────────────────────────────────────
 
-def _prepare(results: dict, pairs: dict, static_check: dict | None = None) -> list[dict]:
+def _prepare(
+    results: dict,
+    pairs: dict,
+    static_check: dict | None = None,
+    sample_meta: dict | None = None,
+) -> list[dict]:
     rows = []
     for r in results.values():
         if r.get("status") != "ok":
             continue
         r = dict(r)
         meta = pairs.get(r["pair_id"], {})
+        smeta = (sample_meta or {}).get(r["sample_id"], {})
         r["split"] = r.get("split") or meta.get("split")
         r["clean"] = meta.get("clean", r.get("clean"))
         r["dataset_static_check"] = (static_check or {}).get(r["sample_id"])
+        if r.get("function") is None and smeta.get("function") is not None:
+            r["function"] = smeta.get("function")
+        if r.get("path") is None and smeta.get("path") is not None:
+            r["path"] = smeta.get("path")
+        if r.get("n_lines") is None and smeta.get("line_start") is not None and smeta.get("line_end") is not None:
+            try:
+                r["n_lines"] = int(smeta["line_end"]) - int(smeta["line_start"]) + 1
+            except (TypeError, ValueError):
+                pass
         r["flagged"] = (r.get("n_findings") or 0) > 0  # SAST gate (sast_flagged view)
         # Soft LLM Screen ∪ SAST: Board ran when gate_origin is sast/llm_screen.
         # Legacy rows (no gate_origin key) used the SAST-only gate.
@@ -218,10 +235,14 @@ def _calibrate(rows: list[dict]) -> dict:
                 for r in rows:
                     r[pred_key] = int(r[score_key] is not None and r[score_key] >= t)
 
-    # Soft LLM Screen: persist / refresh tau_recall from DEV unflagged llm_context_p.
+    # Soft LLM Screen: persist / refresh tau_recall from DEV unflagged scores under rule tau.
     from hackersec.evaluation.realworld import llm_screen
 
-    if llm_screen.ENABLED and llm_screen.RULE == "tau" and rows and any(r.get("llm_context_p") is not None for r in rows):
+    has_screen_scores = any(
+        (r.get("llm_screen_p") if r.get("llm_screen_p") is not None else r.get("llm_context_p")) is not None
+        for r in rows
+    )
+    if llm_screen.ENABLED and llm_screen.RULE == "tau" and rows and has_screen_scores:
         screen = llm_screen.tune_tau_recall(dev) or llm_screen.load_tau()
         if screen:
             out["tau_recall"] = screen.get("tau_recall")
@@ -229,6 +250,10 @@ def _calibrate(rows: list[dict]) -> dict:
             llm_screen.save_tau(screen)
     elif any(r.get("tau_recall") is not None for r in rows):
         out["tau_recall"] = next(r["tau_recall"] for r in rows if r.get("tau_recall") is not None)
+    if any(r.get("llm_screen_threshold") is not None for r in rows):
+        out["llm_screen_threshold"] = next(
+            r["llm_screen_threshold"] for r in rows if r.get("llm_screen_threshold") is not None
+        )
     return out
 
 
@@ -536,7 +561,7 @@ def _telemetry(rows: list[dict]) -> dict:
 
     with_repo = [r for r in rows if isinstance(r.get("repo_context"), dict)]
     if with_repo:
-        out["repo_context"] = {
+        repo_tel = {
             "functions": len(with_repo),
             "available_rate": _rate(with_repo, lambda r: r["repo_context"].get("status") == "ok"),
             "cross_file_callers_rate": _rate(with_repo, lambda r: (r["repo_context"].get("call_sites") or 0) > 0),
@@ -546,6 +571,29 @@ def _telemetry(rows: list[dict]) -> dict:
             "flagged_entry_point_rate": _rate(
                 [r for r in with_repo if r["flagged"]], lambda r: bool(r["repo_context"].get("entry_point"))),
             "mean_context_chars": round(sum(r.get("context_chars") or 0 for r in with_repo) / len(with_repo), 1),
+        }
+        if any("cross_file_callees" in r["repo_context"] for r in with_repo):
+            repo_tel["cross_file_callees_rate"] = _rate(
+                with_repo, lambda r: (r["repo_context"].get("cross_file_callees") or 0) > 0
+            )
+        out["repo_context"] = repo_tel
+
+    with_screen = [r for r in rows if isinstance(r.get("llm_screen"), dict)]
+    if with_screen:
+        screened = [r for r in with_screen if r["llm_screen"].get("status") in ("success", "failed_parsing")]
+        escalated = [r for r in with_screen if r.get("gate_origin") == "llm_screen"]
+        t2_findings = [f for r in escalated for f in r.get("findings", [])]
+        t2_anchors = [f for f in t2_findings if f.get("tool") == "llm_screen"]
+        out["llm_screen"] = {
+            "screened": len(screened),
+            "skipped_sast": sum(1 for r in with_screen if r["llm_screen"].get("status") == "skipped_sast"),
+            "escalated": len(escalated),
+            "parse_failed_rate": _rate(screened, lambda r: r["llm_screen"].get("status") != "success"),
+            "guard_capped_rate": _rate(screened, lambda r: bool(r["llm_screen"].get("guard_capped"))),
+            "anchor_grounded_rate": _rate(escalated, lambda r: bool(r["llm_screen"].get("anchor_grounded"))),
+            "cwe_hint_rate": _rate(escalated, lambda r: bool(r["llm_screen"].get("suspected_cwe"))),
+            "track2_cpg_taint_found_rate": _rate(t2_anchors, lambda f: (f.get("taint_paths") or 0) > 0),
+            "track2_rag_context_rate": _rate(t2_anchors, lambda f: (f.get("rag_hits") or 0) > 0),
         }
 
     baselines = {}
@@ -622,7 +670,7 @@ def _cost(rows: list[dict]) -> dict | None:
         return None
     out = {}
     n = len(rows)
-    for bucket in ("board", "llm_only", "llm_context"):
+    for bucket in ("screen", "board", "llm_only", "llm_context"):
         prompt = completion = calls = used = 0
         seen = False
         for r in rows:
@@ -635,7 +683,7 @@ def _cost(rows: list[dict]) -> dict | None:
             c = int(part.get("calls") or 0)
             calls += c
             used += int(c > 0)
-        if seen:
+        if seen and (bucket != "screen" or calls > 0):
             total = prompt + completion
             out[bucket] = {
                 "prompt_tokens": prompt,
@@ -645,6 +693,23 @@ def _cost(rows: list[dict]) -> dict | None:
                 "functions_with_calls": used,
                 "mean_tokens": round(total / n, 1) if n else None,
             }
+    if "screen" in out and "board" in out:
+        prompt = out["screen"]["prompt_tokens"] + out["board"]["prompt_tokens"]
+        completion = out["screen"]["completion_tokens"] + out["board"]["completion_tokens"]
+        total = prompt + completion
+        used = sum(
+            1 for r in rows
+            if ((r.get("tokens") or {}).get("screen") or {}).get("calls")
+            or ((r.get("tokens") or {}).get("board") or {}).get("calls")
+        )
+        out["pipeline"] = {
+            "prompt_tokens": prompt,
+            "completion_tokens": completion,
+            "total_tokens": total,
+            "calls": out["screen"]["calls"] + out["board"]["calls"],
+            "functions_with_calls": used,
+            "mean_tokens": round(total / n, 1) if n else None,
+        }
     return out or None
 
 
@@ -758,21 +823,31 @@ def _md_cost(v: dict) -> list[str]:
     if not cost:
         return []
     e2e = v["end_to_end"]
-    prefer = {"board": "board_calibrated", "llm_only": "llm_only_calibrated", "llm_context": "llm_context_calibrated"}
-    fallback = {"board": "board", "llm_only": "llm_only", "llm_context": "llm_context"}
+    prefer = {
+        "board": "board_calibrated", "pipeline": "board_calibrated",
+        "llm_only": "llm_only_calibrated", "llm_context": "llm_context_calibrated",
+    }
+    fallback = {
+        "board": "board", "pipeline": "board",
+        "llm_only": "llm_only", "llm_context": "llm_context",
+    }
     L = ["", "**Tokens per detection** (prompt + completion). The mean is over every function, so the SAST "
          "board costs nothing on functions static analysis did not flag. Tokens per true positive uses the "
          "dev-tuned threshold when that row exists.", "",
          "| System | Functions sent to the LLM | Mean tokens / function | True positives | Tokens per true positive |",
          "|---|---|---|---|---|"]
 
-    def line(label: str, calls: int, mean: float, tp: int, total: int) -> str:
+    def line(label: str, calls: int, mean: float, tp: int | None, total: int) -> str:
         per = "—" if not tp else f"{total / tp:,.0f}"
-        return f"| {label} | {calls} | {mean:,.1f} | {tp} | {per} |"
+        tp_s = "—" if tp is None else str(tp)
+        return f"| {label} | {calls} | {mean:,.1f} | {tp_s} | {per} |"
 
     if "sast" in e2e:
         L.append(line(COST_LABELS["sast"], 0, 0.0, e2e["sast"]["tp"], 0))
     for bucket, part in cost.items():
+        if bucket == "screen":
+            L.append(line(COST_LABELS["screen"], part["functions_with_calls"], part["mean_tokens"], None, part["total_tokens"]))
+            continue
         sys = prefer[bucket] if prefer[bucket] in e2e else fallback[bucket]
         if sys not in e2e:
             continue
@@ -928,13 +1003,23 @@ def _markdown(report: dict) -> str:
     if cal.get("tau_recall") is not None:
         screen = cal.get("llm_screen") or {}
         L.append(
-            f"- Soft LLM Screen τ_recall on llm_context_p: **{cal['tau_recall']:.3f}** "
+            f"- Soft LLM Screen τ_recall: **{cal['tau_recall']:.3f}** "
             f"(top ~{100 * (screen.get('pass_rate_target') or 0.25):.0f}% of DEV SAST-unflagged; "
             f"achieved {100 * (screen.get('pass_rate_achieved') or 0):.1f}% of "
             f"{screen.get('n_dev_unflagged_scored', '?')} functions)"
         )
+    elif cal.get("llm_screen_threshold") is not None:
+        L.append(
+            f"- Soft LLM Screen: dedicated SAST-negative blind-spot screen (0 calls on SAST hits), "
+            f"escalates at P(vulnerable) ≥ **{cal['llm_screen_threshold']:.2f}** with grounded Pseudo-SAST anchor"
+        )
     elif llm_screen.ENABLED and llm_screen.RULE == "flag":
-        L.append("- Soft LLM Screen: every function the context baseline flags as VULNERABLE goes to the Board (no score threshold)")
+        L.append("- Soft LLM Screen: every SAST-negative function flagged as VULNERABLE goes to the Board (no score threshold)")
+    elif llm_screen.ENABLED and llm_screen.RULE == "threshold":
+        L.append(
+            f"- Soft LLM Screen: dedicated SAST-negative blind-spot screen, escalates at "
+            f"P(vulnerable) ≥ **{llm_screen.THRESHOLD:.2f}**"
+        )
     L += ["", "Each pair contributes one vulnerable and one fixed function, so flagging every function scores "
           "F1 0.667, accuracy 0.5 and MCC 0 (the trivial reference row). MCC, accuracy and the pairwise "
           "columns show whether a system actually separates vulnerable from fixed code.", ""]
@@ -956,6 +1041,12 @@ def _markdown(report: dict) -> str:
                 L.append(f"- **{k}**: " + ", ".join(f"{kk} {vv}" for kk, vv in val.items()))
             else:
                 L.append(f"- {k}: {val}")
+        L.append("")
+
+    diag_test = (report.get("diagnostics") or {}).get("test")
+    if diag_test:
+        L += ["## Pipeline Diagnostics (Track 1 vs Track 2)", ""]
+        L += diagnostics.render_diagnostics_markdown(diag_test)
         L.append("")
 
     clean = report["views"]["test_clean"]
@@ -1008,13 +1099,16 @@ def build_report(write: bool = True) -> dict:
         statuses[r.get("status")] += 1
 
     static_check = {s["sample_id"]: s.get("dataset_static_check") for s in samples if "sample_id" in s}
-    rows = _prepare(results, pairs, static_check)
+    sample_meta = {s["sample_id"]: s for s in samples if "sample_id" in s}
+    rows = _prepare(results, pairs, static_check, sample_meta)
     calibration = _calibrate(rows)
     systems = _systems(rows)
     pipeline = next((r.get("pipeline") for r in rows if r.get("pipeline")), "v1-per-finding" if rows else "none")
 
     test = [r for r in rows if r["split"] == "test"]
     dev = [r for r in rows if r["split"] == "dev"]
+    test_diag = diagnostics.build_diagnostics(test, "test")
+    dev_diag = diagnostics.build_diagnostics(dev, "dev")
     views = {
         "test": _split_views(test, systems, stats=True),
         "test_clean": _split_views([r for r in test if r["clean"]], systems, stats=True),
@@ -1071,6 +1165,10 @@ def build_report(write: bool = True) -> dict:
         "calibration": calibration,
         "build": state.read_json(state.BUILD_PROGRESS_PATH, {}) or {},
         "views": views,
+        "diagnostics": {
+            "test": {k: v for k, v in test_diag.items() if k != "error_cases"},
+            "dev": {k: v for k, v in dev_diag.items() if k != "error_cases"},
+        },
         "caveats": [
             "Labels follow the fix-commit convention (CVEfixes, PrimeVul): a function changed by a security-fix "
             "commit is vulnerable before the fix and fixed after it. Tangled commits "
@@ -1154,8 +1252,10 @@ def build_report(write: bool = True) -> dict:
         "num_ctx": os.getenv("OLLAMA_NUM_CTX", "4096"),
         "context_chars": os.getenv("LLM_CONTEXT_CHARS", "1200"),
         "repo_context": repo_snapshot.VERSION if has_repo_context else None,
-        "repo_context_chars": os.getenv("LLM_REPO_CONTEXT_CHARS", "800") if has_repo_context else None,
+        "repo_context_chars": os.getenv("LLM_REPO_CONTEXT_CHARS", "1200") if has_repo_context else None,
         "llm_screen": os.getenv("REALWORLD_LLM_SCREEN", "1"),
+        "llm_screen_rule": os.getenv("REALWORLD_LLM_SCREEN_RULE", "threshold"),
+        "llm_screen_threshold": os.getenv("REALWORLD_LLM_SCREEN_THRESHOLD", "0.40"),
         "llm_screen_pass_rate": os.getenv("REALWORLD_LLM_SCREEN_PASS_RATE", "0.25"),
         "tau_recall": calibration.get("tau_recall"),
     })
@@ -1176,6 +1276,15 @@ def build_report(write: bool = True) -> dict:
         stamp = datetime.datetime.now().strftime("%Y-%m-%d_%H%M%S")
         state.write_json_atomic(state.RESULTS_DIR / "report_latest.json", report)
         (state.RESULTS_DIR / "report_latest.md").write_text(report["markdown"], encoding="utf-8")
+        state.write_json_atomic(
+            state.RESULTS_DIR / "diagnostics_latest.json",
+            {
+                "generated_at": report["generated_at"],
+                "pipeline": pipeline,
+                "test": test_diag,
+                "dev": dev_diag,
+            },
+        )
         if calibration.get("fusion_model"):
             state.write_json_atomic(state.RESULTS_DIR / "fusion_model.json", calibration["fusion_model"])
         if calibration.get("full_fusion_model"):

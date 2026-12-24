@@ -169,36 +169,113 @@ def synthesize_sast_attacker(findings: list[Finding]) -> dict:
     }
 
 
+def _is_anchored_screen_lead(f: Finding) -> bool:
+    """True for a grounded single-line Pseudo-SAST anchor produced by the Track 2
+    screen; False for the unanchored whole-function fallback lead."""
+    return f.tool == "llm_screen" and bool(f.code_snippet)
+
+
 def synthesize_screen_indictment(
     suspicion: str | None,
     p_screen: float | None = None,
     findings: list[Finding] | None = None,
+    anchor: dict | None = None,
 ) -> dict:
-    """Static Indictment for a Soft-LLM-Screen candidate: the screen's 1-line
-    suspicion trace is the charge, plus any AST sink and Joern leads the
-    enrichment stage attached. The synthetic whole-function lead that gives
-    Joern and RAG a target is not a finding and is not listed. 0 LLM tokens."""
-    trace = _clip(suspicion, 240) or "The LLM+context screen rated this function suspicious; no SAST alert."
+    """Static Indictment for a Soft-LLM-Screen candidate.
+
+    When a grounded Pseudo-SAST anchor (`target_line`, `code_span`,
+    `untrusted_input`, `why_guard_fails`) is present, it is surfaced directly in
+    the charge along with its Joern taint flow and any AST leads so the Defender,
+    Prosecutor rebuttal, and Judge debate concrete lines instead of prose.
+    Unanchored whole-function synthetic fallback leads are still omitted from
+    `finding_ids`. 0 LLM tokens.
+    """
+    trace = _clip(suspicion, 240) or "The Soft LLM Screen rated this function suspicious; no SAST alert."
     score = f" (screen P(vulnerable)={p_screen:.2f})" if p_screen is not None else ""
-    leads = [f for f in (findings or []) if f.tool != "llm_screen"]
-    if leads:
-        packet = synthesize_sast_attacker(leads)
-        vulnerability = f"Soft LLM Screen suspicion{score}: {trace} | Static/AST leads: {packet['vulnerability']}"
-        exploit_path = f"{trace} | {packet['exploit_path']}"
-        finding_ids = packet["finding_ids"]
+
+    all_findings = list(findings or [])
+    indexed_leads = [
+        (i, f) for i, f in enumerate(all_findings, start=1)
+        if f.tool != "llm_screen" or _is_anchored_screen_lead(f)
+    ]
+
+    anchor_line = None
+    anchor_span = ""
+    anchor_input = ""
+    anchor_guard_gap = ""
+    if anchor and anchor.get("anchor_grounded") and anchor.get("target_line") is not None:
+        anchor_line = anchor.get("target_line")
+        anchor_span = _clip(anchor.get("code_span"), 200)
+        anchor_input = _clip(anchor.get("untrusted_input"), 100)
+        anchor_guard_gap = _clip(anchor.get("why_guard_fails"), 180)
+    else:
+        first_anchored = next((f for _, f in indexed_leads if _is_anchored_screen_lead(f)), None)
+        if first_anchored is not None:
+            anchor_line = first_anchored.line_start
+            anchor_span = _clip(first_anchored.code_snippet, 200)
+
+    anchor_brief = ""
+    if anchor_line is not None:
+        bits = [f"line {anchor_line}"]
+        if anchor_span:
+            bits.append(f"`{anchor_span}`")
+        if anchor_input:
+            bits.append(f"untrusted input: {anchor_input}")
+        if anchor_guard_gap:
+            bits.append(f"guard gap: {anchor_guard_gap}")
+        anchor_brief = " | ".join(bits)
+
+    if indexed_leads:
+        vuln_parts = []
+        path_parts = []
+        finding_ids = [f"F{i}" for i, _ in indexed_leads]
+        for i, f in indexed_leads[:3]:
+            cwe = ", ".join(f.cwe_ids) if f.cwe_ids else "no CWE"
+            vuln_parts.append(f"[F{i}] {f.tool} {f.rule_id} ({f.severity}, {cwe}) line {f.line_start}: {_clip(f.message, 150)}")
+            path_parts.append(f"[F{i}] line {f.line_start}: {_clip(_format_taint(f), 180)}")
+        lead_vuln = " | ".join(vuln_parts)
+        lead_path = " | ".join(path_parts)
+        prefix = f"Soft LLM Screen suspicion{score}: {trace}"
+        if anchor_brief:
+            prefix = f"{prefix} | Anchor: {anchor_brief}"
+        vulnerability = f"{prefix} | Leads: {lead_vuln}"
+        exploit_path = f"{anchor_brief or trace} | {lead_path}"
     else:
         vulnerability = f"Soft LLM Screen suspicion{score}: {trace}"
-        exploit_path = trace
+        if anchor_brief:
+            vulnerability = f"{vulnerability} | Anchor: {anchor_brief}"
+        exploit_path = anchor_brief or trace
         finding_ids = []
-    return {
+
+    out = {
         "finding_ids": finding_ids,
         "vulnerability": vulnerability,
         "exploit_path": exploit_path,
-        "preconditions": "Caller or user-controlled input reaching the suspected operation without the required check",
+        "preconditions": (
+            f"Untrusted input `{anchor_input}` reaching line {anchor_line} without an effective guard"
+            if anchor_line is not None and anchor_input
+            else "Caller or user-controlled input reaching the suspected operation without the required check"
+        ),
         "exploitability_confidence": round(float(p_screen), 4) if p_screen is not None else 0.5,
         "status": "success",
         "source": "llm_screen",
     }
+    if anchor_line is not None:
+        out["target_line"] = anchor_line
+        out["code_span"] = anchor_span
+        out["untrusted_input"] = anchor_input
+    return out
+
+
+def _format_anchor_block(indictment: dict) -> str:
+    if not indictment or indictment.get("target_line") is None:
+        return ""
+    parts = [f"line {indictment['target_line']}"]
+    if indictment.get("code_span"):
+        parts.append(f"code: {_clip(indictment['code_span'], 180)}")
+    if indictment.get("untrusted_input"):
+        parts.append(f"suspected input: {_clip(indictment['untrusted_input'], 100)}")
+    return "\nPseudo-SAST anchor: " + " | ".join(parts)
 
 
 def build_prosecutor_rebuttal_prompt(
@@ -229,21 +306,23 @@ def build_prosecutor_rebuttal_prompt(
     ]
     if track == TRACK_LLM_SCREEN:
         rules.append(
-            "Also name the external input parameter of this function that the charge rests on "
-            "(input_parameter) and copy the one line inside the function that mutates state or exposes data "
-            "(state_line), character for character without the line-number prefix. Use \"\" if none exists."
+            "Also name the external input parameter or external input object (e.g. `user_id`, `request.args`, "
+            "`self.request`) of this function that the charge rests on (input_parameter) and copy the one line "
+            "inside the function that mutates state, exposes data, or invokes the unsafe operation (state_line), "
+            "character for character without the line-number prefix. Use \"\" if none exists."
         )
-        track2_fields = '\n     "input_parameter": "parameter name or empty",\n     "state_line": "exact code line or empty",'
+        track2_fields = '\n     "input_parameter": "parameter or external input expression, or empty",\n     "state_line": "exact code line or empty",'
     rules.append(_INJECTION_GUARD)
     rule_block = "\n".join(f"{i}. {text}" for i, text in enumerate(rules, start=1))
     schema_no = len(rules) + 1
+    anchor_line = _format_anchor_block(indictment)
     return f"""You are the PROSECUTOR on an application security review board, giving a grounded rebuttal.
 You may NOT invent a new sink or new CWE. Inspect ONLY the Static Indictment and the Defender's cited guard/caller.
 
 ===== STATIC INDICTMENT =====
 Findings: {indictment.get("finding_ids") or "none (Soft LLM Screen)"}
 Charge: {_clip(indictment.get("vulnerability"), ARGUMENT_CHARS)}
-Path: {_clip(indictment.get("exploit_path"), ARGUMENT_CHARS)}
+Path: {_clip(indictment.get("exploit_path"), ARGUMENT_CHARS)}{anchor_line}
 
 ===== DEFENDER'S CITED GUARD =====
 Sanitization evidence: {_clip(defender.get("sanitization_evidence"), 400)}{_format_evidence_status(evidence)}
@@ -420,7 +499,7 @@ def build_function_defender_prompt(
 ===== ATTACKER'S CLAIM =====
 Findings: {attacker.get("finding_ids") or "none named"}
 Vulnerability: {_clip(attacker.get("vulnerability"), ARGUMENT_CHARS)}
-Exploit path: {_clip(attacker.get("exploit_path"), ARGUMENT_CHARS)}
+Exploit path: {_clip(attacker.get("exploit_path"), ARGUMENT_CHARS)}{_format_anchor_block(attacker)}
 """
     if track == TRACK_LLM_SCREEN:
         # Track 2 — Semantic Invariant & Missing-Guard Check
@@ -504,8 +583,9 @@ Compare the Defender's claim against this specific verification; check both agai
             "AND the exact missing check is absent from the function (and from callers shown under CONTEXT). "
             "Vote NOT_VULNERABLE if the function is an internal helper not attacker-reachable, or the check "
             "is already enforced locally. This is the stricter track: the base rate of real vulnerabilities "
-            "is lower here, so convict only if the Prosecutor cites a concrete input parameter AND a "
-            "concrete state-mutating or data-exposing line that really exist in the function."
+            "is lower here, so convict only if the Prosecutor cites a concrete input parameter or external "
+            "input object (e.g. request.* / self.*) AND a concrete state-mutating, data-exposing, or unsafe "
+            "line that really exist in the function."
         )
         flow_tail = (
             "For a missing authorization, ownership or bounds check there may be no taint flow at all: a "

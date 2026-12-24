@@ -102,7 +102,7 @@ def check_sanitizer_evidence(
     required = max(min(MIN_SPAN, len(norm_evidence)), int(min_coverage * len(norm_evidence) + 0.999))
     record["required_span"] = required
 
-    match = SequenceMatcher(None, norm_evidence, norm_snippet).find_longest_match(
+    match = SequenceMatcher(None, norm_evidence, norm_snippet, autojunk=False).find_longest_match(
         0, len(norm_evidence), 0, len(norm_snippet)
     )
     record["span_length"] = match.size

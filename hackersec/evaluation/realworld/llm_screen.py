@@ -1,20 +1,20 @@
 """
 Soft LLM Screen (union gate) for functions deterministic SAST does not flag.
 
-Gate rule, default (REALWORLD_LLM_SCREEN_RULE=flag):
-  board_candidate(x) = SAST_Gate(x) OR LLM_flag(x)
+Gate rule, default (REALWORLD_LLM_SCREEN_RULE=threshold):
+  board_candidate(x) = SAST_Gate(x) OR S_screen(x) >= THRESHOLD
 
-LLM_flag is the single-pass context baseline's verdict (`llm_context_pred`, 1 when
-it says VULNERABLE). Every function it flags goes to the Board; no score threshold
-drops any of them.
+S_screen is the dedicated SAST-negative Track 2 screen's P(vulnerable)
+(`llm_screen_p`, default cutoff 0.40 via REALWORLD_LLM_SCREEN_THRESHOLD).
+When the screen is decoupled from the standalone `llm_context` baseline, it
+runs ONLY on SAST-negative functions (saving ~25% of Stage-1 LLM calls) and
+returns a grounded Pseudo-SAST anchor for Joern, RAG, and the Board.
 
-Gate rule tau (REALWORLD_LLM_SCREEN_RULE=tau, the earlier percentile gate):
-  board_candidate(x) = SAST_Gate(x) OR S_LLM(x) >= tau_recall
-
-S_LLM is the single-pass LLM+context probability (`llm_context_p`).
-tau_recall is the score at the (1 - pass_rate) quantile of DEV-split
-SAST-unflagged scores, so roughly the top `pass_rate` most suspicious
-unflagged functions pass (default 25%, mid of the 20–30% band).
+Legacy gate rules kept for ablation / backward compatibility:
+  REALWORLD_LLM_SCREEN_RULE=flag:
+    board_candidate(x) = SAST_Gate(x) OR LLM_flag(x)
+  REALWORLD_LLM_SCREEN_RULE=tau:
+    board_candidate(x) = SAST_Gate(x) OR S_LLM(x) >= tau_recall
 
 Functions that fail both gates are SAFE (no Board tokens). gate_origin is
 `sast` or `llm_screen` for Board candidates so Track 2 prompts can split.
@@ -33,19 +33,24 @@ logger = logging.getLogger(__name__)
 
 # Soft screen on by default; set REALWORLD_LLM_SCREEN=0 to restore SAST-only gate.
 ENABLED = os.getenv("REALWORLD_LLM_SCREEN", "1") not in ("0", "false", "False")
-# "flag": every function the context baseline flags as VULNERABLE goes to the Board.
-# "tau": the earlier score threshold (tau_recall).
-RULE = (os.getenv("REALWORLD_LLM_SCREEN_RULE") or "flag").strip().lower()
-if RULE not in ("flag", "tau"):
-    raise ValueError(f"REALWORLD_LLM_SCREEN_RULE must be 'flag' or 'tau', got {RULE!r}")
-# Fraction of DEV unflagged functions that should pass the screen (mid of 20–30%).
+# "threshold": dedicated screen p_vulnerable >= THRESHOLD (default 0.40).
+# "flag": every function flagged as VULNERABLE goes to the Board.
+# "tau": the earlier DEV-tuned percentile threshold (tau_recall).
+RULE = (os.getenv("REALWORLD_LLM_SCREEN_RULE") or "threshold").strip().lower()
+if RULE not in ("threshold", "flag", "tau"):
+    raise ValueError(f"REALWORLD_LLM_SCREEN_RULE must be 'threshold', 'flag' or 'tau', got {RULE!r}")
+THRESHOLD = float(os.getenv("REALWORLD_LLM_SCREEN_THRESHOLD", "0.40"))
+if not 0.0 <= THRESHOLD <= 1.0:
+    raise ValueError(f"REALWORLD_LLM_SCREEN_THRESHOLD must be in [0, 1], got {THRESHOLD!r}")
+# Fraction of DEV unflagged functions that should pass the screen under rule tau.
 PASS_RATE = float(os.getenv("REALWORLD_LLM_SCREEN_PASS_RATE", "0.25"))
 if not 0.0 < PASS_RATE < 1.0:
     raise ValueError(f"REALWORLD_LLM_SCREEN_PASS_RATE must be in (0, 1), got {PASS_RATE!r}")
-# Optional prior results dir / jsonl with llm_context_p to reuse instead of re-querying.
+# Optional prior results dir / jsonl with screen scores to reuse instead of re-querying.
 SCORE_SOURCE = (os.getenv("REALWORLD_LLM_SCREEN_FROM") or "").strip()
 TAU_PATH = state.RESULTS_DIR / "tau_recall.json"
-SCORE_KEY = "llm_context_p"
+SCORE_KEY = "llm_screen_p"
+LEGACY_SCORE_KEY = "llm_context_p"
 
 
 def percentile_threshold(scores: list[float], pass_rate: float = PASS_RATE) -> float | None:
@@ -65,6 +70,13 @@ def percentile_threshold(scores: list[float], pass_rate: float = PASS_RATE) -> f
     return ordered[cut_idx]
 
 
+def _record_score(record: dict, score_key: str = SCORE_KEY):
+    val = record.get(score_key)
+    if val is None and score_key == SCORE_KEY:
+        val = record.get(LEGACY_SCORE_KEY)
+    return val
+
+
 def tune_tau_recall(
     records: list[dict],
     *,
@@ -77,12 +89,12 @@ def tune_tau_recall(
     there are not enough scored unflagged DEV functions.
     """
     unflagged = [
-        r for r in records
+        (r, _record_score(r, score_key)) for r in records
         if r.get("split") == "dev"
         and not r.get("sast_pred")
-        and r.get(score_key) is not None
+        and _record_score(r, score_key) is not None
     ]
-    scores = [float(r[score_key]) for r in unflagged]
+    scores = [float(s) for _, s in unflagged]
     if len(scores) < 5:
         return None
     tau = percentile_threshold(scores, pass_rate)
@@ -104,9 +116,13 @@ def gate_origin(
     llm_flag: int | bool | None,
     llm_score: float | None = None,
     tau: float | None = None,
+    *,
+    threshold: float | None = None,
+    rule: str | None = None,
 ) -> str | None:
     """Return `sast`, `llm_screen`, or None (SAFE / skip Board).
 
+    Rule threshold (default): llm_score >= THRESHOLD (falls back to llm_flag if score is None).
     Rule flag: an LLM flag passes (llm_score and tau are ignored).
     Rule tau: llm_score must reach tau (llm_flag is ignored).
     """
@@ -114,7 +130,13 @@ def gate_origin(
         return "sast"
     if not ENABLED:
         return None
-    if RULE == "flag":
+    active_rule = (rule or RULE).strip().lower()
+    if active_rule == "threshold":
+        cut = THRESHOLD if threshold is None else float(threshold)
+        if llm_score is not None:
+            return "llm_screen" if float(llm_score) >= cut else None
+        return "llm_screen" if llm_flag else None
+    if active_rule == "flag":
         return "llm_screen" if llm_flag else None
     if tau is not None and llm_score is not None and float(llm_score) >= tau:
         return "llm_screen"
@@ -158,7 +180,8 @@ def collect_score_records(splits: dict[str, dict], current: dict[str, dict] | No
     def absorb(rows: list[dict]) -> None:
         for r in rows:
             sid = r.get("sample_id")
-            if not sid or r.get(SCORE_KEY) is None:
+            score = _record_score(r, SCORE_KEY)
+            if not sid or score is None:
                 continue
             pid = r.get("pair_id")
             split = r.get("split") or (splits.get(pid) or {}).get("split")
@@ -167,7 +190,7 @@ def collect_score_records(splits: dict[str, dict], current: dict[str, dict] | No
                 "pair_id": pid,
                 "split": split,
                 "sast_pred": int(bool(r.get("sast_pred"))),
-                SCORE_KEY: r.get(SCORE_KEY),
+                SCORE_KEY: score,
                 "label": r.get("label"),
             }
 
